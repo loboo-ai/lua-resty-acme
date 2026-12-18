@@ -205,10 +205,12 @@ addresses, which can't use `dns-01`, with `http-01`.
 
 When the CA supports [ACME Renewal Information](https://www.rfc-editor.org/rfc/rfc9773) (ARI),
 a certificate is renewed at a random time inside the window the CA suggests, and the renewal order
-tells the CA which certificate is replaced. Otherwise, or when the renewal information can't be
-fetched, a certificate is renewed
+tells the CA which certificate is replaced. When the CA refuses that, for example because the
+certificate was issued by the staging CA or to another account, the certificate is ordered anew.
+Otherwise, or when the renewal information can't be fetched, a certificate is renewed
 `renew_threshold` seconds before it expires, capped at a third of its lifetime so a certificate
-living shorter than `renew_threshold` is not renewed on every check.
+living shorter than `renew_threshold` is not renewed on every check. An expired certificate is
+renewed right away.
 
 ## Advanced Usage
 

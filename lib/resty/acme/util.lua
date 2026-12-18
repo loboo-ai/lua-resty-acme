@@ -200,7 +200,15 @@ local function create_csr(domain_pkey, ...)
     end
   end
 
+  -- the public key goes first: lua-resty-openssl re-encodes the request info when
+  -- extensions change, which fails on an empty key and leaves the error queued in
+  -- OpenSSL, later logged by nginx as "ignoring stale global SSL error"
   local csr = openssl.csr.new()
+  _, err = csr:set_pubkey(domain_pkey)
+  if err then
+    return nil, "failed to set_pubkey: " .. err
+  end
+
   if common_name then
     local subject = openssl.name.new()
     _, err = subject:add("CN", common_name)
@@ -215,11 +223,6 @@ local function create_csr(domain_pkey, ...)
   _, err = csr:set_subject_alt_name(alt)
   if err then
     return nil, "failed to set_subject_alt: " .. err
-  end
-
-  _, err = csr:set_pubkey(domain_pkey)
-  if err then
-    return nil, "failed to set_pubkey: " .. err
   end
 
   _, err = csr:sign(domain_pkey)
@@ -325,26 +328,96 @@ local function aki_key_identifier(der)
   return der:sub(start, start + len - 1)
 end
 
+-- returns the tag, the content and the position after the element
+local function der_element(der, pos)
+  local tag = der:byte(pos)
+  if not tag then
+    return nil
+  end
+  local len, start = der_length(der, pos + 1)
+  if not len or start + len - 1 > #der then
+    return nil
+  end
+  return tag, der:sub(start, start + len - 1), start + len
+end
+
+-- 2.5.29.35
+local oid_authority_key_identifier = "\85\29\35"
+
+-- Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
+local function extensions_aki(extensions)
+  local _, list = der_element(extensions, 1)
+  local pos = 1
+  while list and pos <= #list do
+    local tag, ext
+    tag, ext, pos = der_element(list, pos)
+    if tag ~= 0x30 then
+      return nil
+    end
+    local t, oid, p = der_element(ext, 1)
+    if t == 0x06 and oid == oid_authority_key_identifier then
+      local value
+      t, value, p = der_element(ext, p)
+      if t == 0x01 then
+        t, value = der_element(ext, p)
+      end
+      return t == 0x04 and aki_key_identifier(value) or nil
+    end
+  end
+  return nil
+end
+
+-- serialNumber content octets and AKI keyIdentifier of a DER certificate; walks the
+-- DER directly since lua-resty-openssl's extension:to_der() cuts the value at the
+-- first zero byte
+local function certificate_serial_and_aki(der)
+  local tag, cert = der_element(der, 1)
+  if tag ~= 0x30 then
+    return nil
+  end
+  local tbs
+  tag, tbs = der_element(cert, 1)
+  if tag ~= 0x30 then
+    return nil
+  end
+
+  local content, pos
+  tag, content, pos = der_element(tbs, 1)
+  -- [0] version
+  if tag == 0xa0 then
+    tag, content, pos = der_element(tbs, pos)
+  end
+  if tag ~= 0x02 then
+    return nil
+  end
+  local serial = content
+
+  while pos and pos <= #tbs do
+    tag, content, pos = der_element(tbs, pos)
+    -- [3] extensions
+    if tag == 0xa3 then
+      return serial, extensions_aki(content)
+    end
+  end
+  return serial, nil
+end
+
 -- RFC 9773 section 4.1: base64url(AKI keyIdentifier) "." base64url(serial DER content octets)
 local function ari_cert_id(cert_pem)
   local cert, err = openssl.x509.new(cert_pem)
   if err then
     return nil, "failed to parse certificate: " .. err
   end
-  local ext = cert:get_extension("authorityKeyIdentifier")
-  local keyid = ext and aki_key_identifier(ext:to_der())
+  local der, err = cert:tostring("DER")
+  if not der then
+    return nil, "failed to encode certificate: " .. tostring(err)
+  end
+  local serial, keyid = certificate_serial_and_aki(der)
+  if not serial then
+    return nil, "malformed certificate"
+  end
   if not keyid then
     return nil, "certificate has no authority key identifier"
-  end
-  local serial, err = cert:get_serial_number()
-  if not serial then
-    return nil, "failed to read serial number: " .. (err or "nil")
-  end
-  serial = serial:to_binary()
-  -- DER INTEGER is signed: a leading 0x00 keeps a positive serial positive
-  local first = serial:byte(1)
-  if not first or first >= 0x80 then
-    serial = "\0" .. serial
   end
   return encode_base64url(keyid) .. "." .. encode_base64url(serial), nil
 end

@@ -333,21 +333,37 @@ function AUTOSSL.update_cert(data)
   return err
 end
 
+-- uniform in [0, 1); math.random starts from the same fixed seed in every worker
+local function random_fraction()
+  local b1, b2, b3, b4 = openssl.rand.bytes(4):byte(1, 4)
+  return (((b1 * 256 + b2) * 256 + b3) * 256 + b4) / 4294967296
+end
+
 -- RFC 9773 section 4.2: renew at a random time inside the CA's suggested window, right
--- away when that time comes before the next check. Without a window, renew_threshold
--- is capped at a third of the lifetime, otherwise a certificate living shorter than
--- the threshold would be renewed on every check.
+-- away when that time comes before the next check; an expired certificate is renewed
+-- without asking (section 4.3). Without a window, renew_threshold is capped at a third
+-- of the lifetime, otherwise a certificate living shorter than the threshold would be
+-- renewed on every check.
 local function renewal_due(domain, cert_pem, now)
+  local cert, err = openssl.x509.new(cert_pem)
+  if err then
+    log(ngx_WARN, "failed to parse stored cert for ", domain, ", renewing it: ", err)
+    return true
+  end
+  local not_before, not_after = cert:get_lifetime()
+  if now >= not_after then
+    return true
+  end
+
   local window, err = AUTOSSL.client:renewal_info(cert_pem)
   if window then
-    local at = window.start + math.random() * (window["end"] - window.start)
+    local at = window.start + random_fraction() * (window["end"] - window.start)
     return at < now + AUTOSSL.config.renew_check_interval
   end
   if err then
     log(ngx_WARN, "failed to get renewal info for ", domain, ", using renew_threshold: ", err)
   end
 
-  local not_before, not_after = openssl.x509.new(cert_pem):get_lifetime()
   local threshold = math.min(AUTOSSL.config.renew_threshold, (not_after - not_before) / 3)
   return not_after - now < threshold
 end
@@ -686,8 +702,8 @@ function AUTOSSL.ssl_certificate()
     elseif certkey then
       if chains_set_count == 0 then
         ssl.clear_certs()
-        chains_set_count = chains_set_count + 1
       end
+      chains_set_count = chains_set_count + 1
       chains_set[i] = true
 
       log(ngx_DEBUG, "set ", typ, " key for domain ", domain)
@@ -700,7 +716,7 @@ function AUTOSSL.ssl_certificate()
     get_cert_inline(i, typ)
   end
 
-  if domain_key_types_count ~= chains_set then
+  if chains_set_count < domain_key_types_count then
     local update_cert_loop = function()
       for i, typ in ipairs(domain_key_types) do
         if not chains_set[i] then

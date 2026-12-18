@@ -10,7 +10,7 @@ local log = util.log
 local ngx_ERR = ngx.ERR
 local ngx_INFO = ngx.INFO
 local ngx_DEBUG = ngx.DEBUG
-local ngx_WARN = ngx.DEBUG
+local ngx_WARN = ngx.WARN
 
 local json = cjson.new()
 -- some implemntations like ZeroSSL doesn't like / to be escaped
@@ -329,7 +329,7 @@ function _M:post(url, payload, headers, nonce)
     body = json.decode(resp.body)
     if body.type == 'urn:ietf:params:acme:error:badNonce' and resp.headers["Replay-Nonce"] then
       if not nonce then
-        log(ngx_WARN, "bad nonce: recoverable error, retrying")
+        log(ngx_INFO, "bad nonce: recoverable error, retrying")
         return self:post(url, payload, headers, resp.headers["Replay-Nonce"])
       elseif not TEST_TRY_NONCE_INFINITELY then
         return nil, nil, "bad nonce: failed again, bailing out"
@@ -473,7 +473,8 @@ function _M:renewal_info(cert_pem)
   local window = ok and type(info) == "table" and info.suggestedWindow
   local window_start = type(window) == "table" and util.parse_rfc3339(window["start"])
   local window_end = type(window) == "table" and util.parse_rfc3339(window["end"])
-  if not window_start or not window_end or window_end < window_start then
+  -- RFC 9773 section 4.2: a window that ends at or before its start is invalid
+  if not window_start or not window_end or window_end <= window_start then
     return nil, "renewal info response malformed: " .. resp.body
   end
 
@@ -613,24 +614,28 @@ local function authz_name(authz)
   return value
 end
 
+-- RFC 8738 section 6 validates IP identifiers over tls-alpn-01 with a reverse-DNS
+-- SNI, which the tls-alpn-01 handler doesn't serve
+local function applicable(self, authz, typ)
+  local is_ip = authz.identifier and authz.identifier.type == "ip"
+  return self.challenge_handlers[typ] ~= nil and not (is_ip and typ == "tls-alpn-01")
+end
+
 -- RFC 8555 section 7.5.1: the client responds to one challenge per authorization.
 -- A challenge left processing by an earlier attempt (the CA reuses pending
 -- authorizations) is resumed instead of starting another one.
 local function pick_challenge(self, authz)
   local pending = {}
   for _, c in ipairs(authz.challenges or {}) do
-    if c.status == "processing" and self.challenge_handlers[c.type] then
+    if c.status == "processing" and applicable(self, authz, c.type) then
       return c
     elseif c.status == "pending" then
       pending[c.type] = c
     end
   end
 
-  local is_ip = authz.identifier and authz.identifier.type == "ip"
   for _, typ in ipairs(self.conf.enabled_challenge_handlers) do
-    -- RFC 8738 section 6 validates IP identifiers over tls-alpn-01 with a
-    -- reverse-DNS SNI, which the tls-alpn-01 handler doesn't serve
-    if pending[typ] and not (is_ip and typ == "tls-alpn-01") then
+    if pending[typ] and applicable(self, authz, typ) then
       return pending[typ]
     end
   end
@@ -643,37 +648,38 @@ local function pick_challenge(self, authz)
               ", offered: " .. table.concat(offered, ", ")
 end
 
-local function prepare_authorizations(self, authz_urls)
-  local registered = {}
+-- a challenge is added to registered before the handler is asked, so one that fails
+-- halfway (a TXT record written but never seen propagated) is cleaned up as well
+local function prepare_authorizations(self, authz_urls, registered)
   for _, authz_url in ipairs(authz_urls) do
     -- POST-as-GET request with empty payload
     local authz, _, err = self:post(authz_url)
     if err then
-      return nil, "failed to fetch authz: " .. err
+      return "failed to fetch authz: " .. err
     end
 
     if authz.status == "valid" then
       log(ngx_DEBUG, "authorization for ", authz_name(authz), " is already valid")
     elseif authz.status ~= "pending" then
-      return nil, "authorization for " .. authz_name(authz) .. " is " .. tostring(authz.status)
+      return "authorization for " .. authz_name(authz) .. " is " .. tostring(authz.status)
     else
       local challenge, err = pick_challenge(self, authz)
       if not challenge then
-        return nil, err
+        return err
       end
 
       local typ = challenge.type
       local handler = self.challenge_handlers[typ]
       local names = { authz_name(authz) }
+      registered[#registered + 1] = { handler = handler, token = challenge.token, names = names }
       local err = handler:register_challenge(
         challenge.token,
         challenge.token .. "." .. self.account_thumbprint,
         names
       )
       if err then
-        return nil, "error registering challenge: " .. err
+        return "error registering challenge: " .. err
       end
-      registered[#registered + 1] = { handler = handler, token = challenge.token, names = names }
       log(ngx_DEBUG, "register challenge ", typ, ": ", challenge.token)
 
       if challenge.status == "pending" then
@@ -687,31 +693,27 @@ local function prepare_authorizations(self, authz_urls)
         -- https://tools.ietf.org/html/rfc8555#section-7.5.1
         local _, _, err = self:post(challenge.url, {})
         if err then
-          return nil, "error start challenge check: " .. err
+          return "error start challenge check: " .. err
         end
       end
     end
   end
-  return registered, nil
+  return nil
 end
 
--- create certificate workflow, used in new cert or renewal
-local function order_certificate(self, domain_key, names, replaces)
-  local order_body, order_headers, err, problem = new_order(self, names, replaces)
-  if replaces and problem and problem.type == "urn:ietf:params:acme:error:alreadyReplaced" then
-    log(ngx_INFO, "certificate ", replaces, " is already replaced, ordering without replaces")
-    order_body, order_headers, err = new_order(self, names, nil)
+-- dns providers are pluggable, so one that throws while deleting a record must neither
+-- lose an issued certificate nor turn a failed order into an uncaught error
+local function cleanup_challenges(registered)
+  for _, r in ipairs(registered) do
+    local ok, err = pcall(r.handler.cleanup_challenge, r.handler, r.token, r.names)
+    if not ok or err then
+      log(ngx_WARN, "failed to clean up challenge ", r.token, ": ", err)
+    end
   end
-  if err then
-    return nil, "failed to create new order: " .. err
-  end
+end
 
-  log(ngx_DEBUG, "new order: ", json.encode(order_body))
-
-  local finalize_url = order_body.finalize
-  local order_url = order_headers["location"]
-
-  local registered, err = prepare_authorizations(self, order_body.authorizations or {})
+local function complete_order(self, domain_key, names, order_body, order_url, registered)
+  local err = prepare_authorizations(self, order_body.authorizations or {}, registered)
   if err then
     return nil, err
   end
@@ -732,18 +734,43 @@ local function order_certificate(self, domain_key, names, replaces)
     return nil, "failed to create csr: " .. err
   end
 
-  local cert, err = self:finalize(finalize_url, order_url, csr)
+  local cert, err = self:finalize(order_body.finalize, order_url, csr)
   if err then
     return nil, err
   end
 
   log(ngx_DEBUG, "order is completed: ", order_url)
+  return cert, nil
+end
 
-  for _, r in ipairs(registered) do
-    r.handler:cleanup_challenge(r.token, r.names)
+-- RFC 9773 section 5: Boulder rejects `replaces` with these when the certificate is
+-- already replaced, unknown to the CA (e.g. after switching from staging) or issued
+-- to another account
+local replaces_rejections = {
+  ["urn:ietf:params:acme:error:alreadyReplaced"] = true,
+  ["urn:ietf:params:acme:error:malformed"] = true,
+  ["urn:ietf:params:acme:error:unauthorized"] = true,
+}
+
+-- create certificate workflow, used in new cert or renewal
+local function order_certificate(self, domain_key, names, replaces)
+  local order_body, order_headers, err, problem = new_order(self, names, replaces)
+  if replaces and problem and replaces_rejections[problem.type] then
+    log(ngx_WARN, "CA refused to replace certificate ", replaces, ": ", err,
+                  ", ordering without replaces")
+    order_body, order_headers, err = new_order(self, names, nil)
+  end
+  if err then
+    return nil, "failed to create new order: " .. err
   end
 
-  return cert, nil
+  log(ngx_DEBUG, "new order: ", json.encode(order_body))
+
+  local registered = {}
+  local cert, err = complete_order(self, domain_key, names, order_body,
+                                   order_headers["location"], registered)
+  cleanup_challenges(registered)
+  return cert, err
 end
 
 function _M:order_certificate(domain_key, ...)

@@ -329,3 +329,48 @@ set ecc key
 [warn]
 [error]
 
+=== TEST 5: IP address certificate for a connection without SNI
+--- http_config eval: ::make_http_config("'rsa'", "/tmp/account.key", "'dns-01', 'http-01'")
+--- config
+    listen 5002;
+    listen 5001 ssl;
+    ssl_certificate /tmp/default.pem;
+    ssl_certificate_key /tmp/default.key;
+
+    ssl_certificate_by_lua_block {
+        require("resty.acme.autossl").ssl_certificate()
+    }
+
+    location /.well-known {
+        content_by_lua_block {
+            require("resty.acme.autossl").serve_http_challenge()
+        }
+    }
+
+    location ~ /t/(.+) {
+        set $ip $1;
+        content_by_lua_block {
+            local ngx_pipe = require "ngx.pipe"
+            local opts = {
+                merge_stderr = true,
+                buffer_size = 256000,
+            }
+            for i=0,15,1 do
+                local proc = ngx_pipe.spawn({'bash', '-c', "echo q |openssl s_client -connect ".. ngx.var.ip .. ":5001 -noservername|openssl x509 -noout -text && sleep 0.1"}, opts)
+                local data = proc:stdout_read_all()
+                if data and data:find("IP Address:" .. ngx.var.ip, 1, true) then
+                    ngx.say(data)
+                    return
+                end
+                ngx.sleep(2)
+            end
+            ngx.say("timeout")
+        }
+    }
+--- request eval
+"GET /t/" . ($ENV{'TEST_ACME_IP'} || '10.30.50.1')
+--- response_body_like eval
+"Pebble Intermediate.+IP Address:" . quotemeta($ENV{'TEST_ACME_IP'} || '10.30.50.1')
+--- no_error_log
+[warn]
+[error]

@@ -103,17 +103,27 @@ local function get_record_id(self, fqdn)
     return nil, "get_record_id: " .. err
   end
 
-  local body = cjson.decode(resp.body)
+  if resp.status ~= 200 then
+    return nil, "dnspod returned non 200 status: " .. resp.status .. " body: " .. tostring(resp.body)
+  end
+
+  local ok, body = pcall(cjson.decode, resp.body)
+  if not ok or type(body) ~= "table" then
+    return nil, "malformed dnspod response: " .. tostring(resp.body)
+  end
 
   local records = {}
 
-  for _, record in ipairs(body.records) do
-    if record.type == "TXT" then
-      records[#records+1] = record.id
+  -- DNSPod leaves out "records", or sets it to null, when there is none
+  if type(body.records) == "table" then
+    for _, record in ipairs(body.records) do
+      if record.type == "TXT" then
+        records[#records+1] = record.id
+      end
     end
   end
 
-  return records 
+  return records
 end
 
 function _M:delete_txt_record(fqdn)
