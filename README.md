@@ -158,6 +158,58 @@ Otherwise a non-wildcard certificate will be created as fallback.
 
 By default, the wildcard domain `*.example.com` will appear in Common Name. When `wildcard_domain_in_san` is set to `true` however, a cert with Common Name `example.com` and Subject Alternate Name `*.example.com` will be created. Note both `*.example.com` and `example.com` should appear in `dns_provider_accounts`.
 
+## IP address certificates
+
+IPv4 and IPv6 addresses are ordered as `ip` identifiers ([RFC 8738](https://www.rfc-editor.org/rfc/rfc8738))
+and put into iPAddress Subject Alternate Names. A certificate for IP addresses only has no Common Name.
+
+A client connecting to an IP address sends no SNI, so `autossl` serves and creates the certificate
+for the local address the connection is accepted on. To enable it:
+
+- Add the addresses to `domain_whitelist`. IPv6 addresses may be written in any textual form,
+  they are normalized as [RFC 5952](https://www.rfc-editor.org/rfc/rfc5952) describes, which is
+  also the form passed to `domain_whitelist_callback` and used in storage.
+- Put `ssl_certificate_by_lua_block` and the `/.well-known` location from the [Synopsis](#synopsis)
+  into the server that receives requests without SNI or with the IP address as `Host`, usually the
+  `default_server` of port 443 and 80.
+- Enable `http-01`. `dns-01` can't validate IP addresses, and `tls-alpn-01` is not used for them
+  since the handler doesn't serve the reverse DNS name the CA sends as SNI.
+- Request the profile the CA requires. Let's Encrypt only issues IP address certificates with the
+  `shortlived` profile (valid for about 6 days):
+
+```lua
+require("resty.acme.autossl").init({
+    tos_accepted = true,
+    account_key_path = "/etc/openresty/account.key",
+    domain_whitelist = { "example.com", "203.0.113.10", "2001:db8::10" },
+    enabled_challenge_handlers = { "http-01" },
+}, {
+    profile = function(identifiers)
+        for _, id in ipairs(identifiers) do
+            if id.type == "ip" then
+                return "shortlived"
+            end
+        end
+    end,
+})
+```
+
+## Challenge selection
+
+For each authorization only one challenge is answered: the first type in `enabled_challenge_handlers`
+that the CA offers and that applies to the identifier. For example
+`enabled_challenge_handlers = { "dns-01", "http-01" }` validates domains with `dns-01`, and IP
+addresses, which can't use `dns-01`, with `http-01`.
+
+## Renewal
+
+When the CA supports [ACME Renewal Information](https://www.rfc-editor.org/rfc/rfc9773) (ARI),
+a certificate is renewed at a random time inside the window the CA suggests, and the renewal order
+tells the CA which certificate is replaced. Otherwise, or when the renewal information can't be
+fetched, a certificate is renewed
+`renew_threshold` seconds before it expires, capped at a third of its lifetime so a certificate
+living shorter than `renew_threshold` is not renewed on every check.
+
 ## Advanced Usage
 
 ### Use a function to include domains
@@ -443,7 +495,7 @@ default_config = {
   failure_cooloff = 300,
   -- function that returns interval to wait before retrying after failed certificate request
   failure_cooloff_callback = nil,
-  -- the threshold to renew a cert before it expires, in seconds
+  -- the threshold to renew a cert before it expires, in seconds, see Renewal
   renew_threshold = 7 * 86400,
   -- interval to check cert renewal, in seconds
   renew_check_interval = 6 * 3600,
@@ -453,7 +505,7 @@ default_config = {
   storage_config = {
     shm_name = 'acme',
   },
-  -- the challenge types enabled
+  -- the challenge types enabled, in order of preference, see Challenge selection
   enabled_challenge_handlers = { 'http-01' },
   -- time to wait before signaling ACME server to validate in seconds
   challenge_start_delay = 0,
@@ -546,8 +598,12 @@ default_config = {
   storage_config = {
     shm_name = "acme"
   },
-  -- the challenge types enabled, selection of `http-01` and `tls-alpn-01`
+  -- the challenge types enabled in order of preference, selection of `http-01`,
+  -- `tls-alpn-01` and `dns-01`
   enabled_challenge_handlers = {"http-01"},
+  -- the certificate profile to request, a profile name or a function that receives
+  -- the order identifiers and returns a profile name or nil
+  profile = nil,
   -- select preferred root CA issuer's Common Name if appliable
   preferred_chain = nil,
   -- callback function that allows to wait before signaling ACME server to validate
@@ -602,6 +658,12 @@ challenge_start_callback = function(challenge_type, challenge_token)
 end
 ```
 
+`profile` selects a [certificate profile](https://datatracker.ietf.org/doc/draft-ietf-acme-profiles/)
+the CA advertises in its directory; ordering fails if the CA doesn't offer it. When `profile` is a
+function, it receives the identifiers of each order, a list of `{ type = "dns" | "ip", value = ... }`,
+and returns the profile name, or nil to let the CA choose. See
+[IP address certificates](#ip-address-certificates) for an example.
+
 See also [Storage Adapters](#storage-adapters) below.
 
 [Back to TOC](#table-of-contents)
@@ -617,10 +679,30 @@ login or register an account.
 
 ### client:order_certificate
 
-**syntax**: *err = client:order_certificate(domain,...)*
+**syntax**: *cert, err = client:order_certificate(domain_key, domain, ...)*
 
-Create a certificate with one or more domains. Note that wildcard domains are not
-supported as it can only be verified by [dns-01](https://letsencrypt.org/docs/challenge-types/) challenge.
+Create a certificate with one or more domains or IP addresses, using `domain_key` (PEM) as the
+private key. Wildcard domains can only be verified by [dns-01](https://letsencrypt.org/docs/challenge-types/)
+challenge. See [Challenge selection](#challenge-selection).
+
+[Back to TOC](#table-of-contents)
+
+### client:renew_certificate
+
+**syntax**: *cert, err = client:renew_certificate(domain_key, cert, domain, ...)*
+
+Same as `client:order_certificate`, and tells a CA supporting ACME Renewal Information that the
+new certificate replaces `cert` (PEM).
+
+[Back to TOC](#table-of-contents)
+
+### client:renewal_info
+
+**syntax**: *window, err = client:renewal_info(cert)*
+
+Fetch the renewal window the CA suggests for `cert` (PEM), as
+`{ start = unix_seconds, ["end"] = unix_seconds }`. Returns `nil, nil` when the CA doesn't support
+ACME Renewal Information. Requires `client:init()`.
 
 [Back to TOC](#table-of-contents)
 

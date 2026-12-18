@@ -48,8 +48,11 @@ local default_config = {
   storage_config = {
     shm_name = "acme"
   },
-  -- the challenge types enabled
+  -- the challenge types enabled, in order of preference
   enabled_challenge_handlers = {"http-01"},
+  -- the certificate profile to request, a profile name or a function that receives
+  -- the order identifiers and returns a profile name or nil
+  profile = nil,
   -- select preferred root CA issuer's Common Name if appliable
   preferred_chain = nil,
   -- callback function that allows to wait before signaling ACME server to validate
@@ -110,6 +113,11 @@ function _M.new(conf)
 
   if not conf.enabled_challenge_handlers then
     return nil, "at least one challenge handler is needed"
+  end
+
+  local profile_type = type(conf.profile)
+  if profile_type ~= "nil" and profile_type ~= "string" and profile_type ~= "function" then
+    return nil, "profile must be a string or a function, got " .. profile_type
   end
 
   -- TODO: catch error and return gracefully
@@ -285,7 +293,7 @@ end
 -- @param payload   Request content
 -- @param headers   Lua table with request headers
 --
--- @return Response object or tuple (nil, msg) on errors
+-- @return Response object or tuple (nil, nil, msg, problem document) on errors
 function _M:post(url, payload, headers, nonce)
   local httpc = new_httpc()
   if not headers then
@@ -327,7 +335,7 @@ function _M:post(url, payload, headers, nonce)
         return nil, nil, "bad nonce: failed again, bailing out"
       end
     else
-      return nil, nil, body.detail or body.type
+      return nil, nil, body.detail or body.type, body
     end
   else
     body = resp.body
@@ -392,31 +400,84 @@ function _M:new_nonce()
   end
 end
 
-function _M:new_order(...)
-  local domains = {...}
-  if domains.n == 0 then
+local function order_profile(self, identifiers)
+  local profile = self.conf.profile
+  if type(profile) == "function" then
+    profile = profile(identifiers)
+  end
+  if profile == nil then
+    return nil, nil
+  end
+
+  local meta = self.directory["meta"]
+  local offered = type(meta) == "table" and meta["profiles"]
+  if type(offered) ~= "table" or not offered[profile] then
+    return nil, "profile " .. tostring(profile) .. " is not offered by the CA"
+  end
+  return profile, nil
+end
+
+local function new_order(self, names, replaces)
+  if #names == 0 then
     return nil, nil, "at least one domains should be provided"
   end
 
   local identifiers = {}
-  for i, domain in ipairs(domains) do
-    identifiers[i] = {
-      type = "dns",
-      value = domain
-    }
+  for i, name in ipairs(names) do
+    identifiers[i] = util.identifier(name)
   end
 
-  local body, headers, err = self:post(self.directory["newOrder"],
-    {
-      identifiers = identifiers,
-    }
-  )
+  local profile, err = order_profile(self, identifiers)
+  if err then
+    return nil, nil, err
+  end
 
+  return self:post(self.directory["newOrder"], {
+    identifiers = identifiers,
+    profile = profile,
+    replaces = replaces,
+  })
+end
+
+function _M:new_order(...)
+  local body, headers, err = new_order(self, {...})
   if err then
     return nil, nil, err
   end
 
   return body, headers, nil
+end
+
+-- RFC 9773: returns the suggested renewal window as unix seconds, or nil if the CA
+-- doesn't support ACME Renewal Information
+function _M:renewal_info(cert_pem)
+  local endpoint = self.directory["renewalInfo"]
+  if not endpoint then
+    return nil, nil
+  end
+
+  local cert_id, err = util.ari_cert_id(cert_pem)
+  if err then
+    return nil, err
+  end
+
+  local resp, err = new_httpc():request_uri(endpoint .. "/" .. cert_id)
+  if err then
+    return nil, "renewal info request failed: " .. err
+  end
+  if resp.status ~= 200 then
+    return nil, "renewal info request failed: status code " .. resp.status
+  end
+
+  local ok, info = pcall(json.decode, resp.body)
+  local window = ok and type(info) == "table" and info.suggestedWindow
+  local window_start = type(window) == "table" and util.parse_rfc3339(window["start"])
+  local window_end = type(window) == "table" and util.parse_rfc3339(window["end"])
+  if not window_start or not window_end or window_end < window_start then
+    return nil, "renewal info response malformed: " .. resp.body
+  end
+
+  return { start = window_start, ["end"] = window_end }, nil
 end
 
 local function watch_order_status(self, order_url, target)
@@ -544,54 +605,78 @@ function _M:finalize(finalize_url, order_url, csr)
   return body
 end
 
--- create certificate workflow, used in new cert or renewal
-function _M:order_certificate(domain_key, ...)
-  -- create new-order request
-  local order_body, order_headers, err = self:new_order(...)
-  if err then
-    return nil, "failed to create new order: " .. err
+local function authz_name(authz)
+  local value = tostring(authz.identifier and authz.identifier.value)
+  if authz.wildcard then
+    return "*." .. value
+  end
+  return value
+end
+
+-- RFC 8555 section 7.5.1: the client responds to one challenge per authorization.
+-- A challenge left processing by an earlier attempt (the CA reuses pending
+-- authorizations) is resumed instead of starting another one.
+local function pick_challenge(self, authz)
+  local pending = {}
+  for _, c in ipairs(authz.challenges or {}) do
+    if c.status == "processing" and self.challenge_handlers[c.type] then
+      return c
+    elseif c.status == "pending" then
+      pending[c.type] = c
+    end
   end
 
-  log(ngx_DEBUG, "new order: ", json.encode(order_body))
+  local is_ip = authz.identifier and authz.identifier.type == "ip"
+  for _, typ in ipairs(self.conf.enabled_challenge_handlers) do
+    -- RFC 8738 section 6 validates IP identifiers over tls-alpn-01 with a
+    -- reverse-DNS SNI, which the tls-alpn-01 handler doesn't serve
+    if pending[typ] and not (is_ip and typ == "tls-alpn-01") then
+      return pending[typ]
+    end
+  end
 
-  -- setup challenges
-  local finalize_url = order_body.finalize
-  local order_url = order_headers["location"]
-  local authzs = order_body.authorizations or {}
-  local registered_challenges = {}
-  local registered_challenge_count = 0
-  local has_valid_challenge = false
+  local offered = {}
+  for typ in pairs(pending) do
+    offered[#offered + 1] = typ
+  end
+  return nil, "no enabled challenge handler applies to " .. authz_name(authz) ..
+              ", offered: " .. table.concat(offered, ", ")
+end
 
-  for _, authz in ipairs(authzs) do
+local function prepare_authorizations(self, authz_urls)
+  local registered = {}
+  for _, authz_url in ipairs(authz_urls) do
     -- POST-as-GET request with empty payload
-    local challenges, _, err = self:post(authz)
+    local authz, _, err = self:post(authz_url)
     if err then
       return nil, "failed to fetch authz: " .. err
     end
 
-    if not challenges.challenges then
-      log(ngx_WARN, "fetching challenges returns an error: ", err)
-      goto nextchallenge
-    end
-    for _, challenge in ipairs(challenges.challenges) do
+    if authz.status == "valid" then
+      log(ngx_DEBUG, "authorization for ", authz_name(authz), " is already valid")
+    elseif authz.status ~= "pending" then
+      return nil, "authorization for " .. authz_name(authz) .. " is " .. tostring(authz.status)
+    else
+      local challenge, err = pick_challenge(self, authz)
+      if not challenge then
+        return nil, err
+      end
+
       local typ = challenge.type
-      if challenge.status ~= 'pending' and challenge.status ~= 'processing' then
-        if challenge.status == 'valid' then
-          has_valid_challenge = true
-        end
-        log(ngx_DEBUG, "challenge ", typ, ": ", challenge.token, " is ", challenge.status, ", skipping")
-      elseif self.challenge_handlers[typ] then
-        local err = self.challenge_handlers[typ]:register_challenge(
-          challenge.token,
-          challenge.token .. "." .. self.account_thumbprint,
-          {...}
-        )
-        if err then
-          return nil, "error registering challenge: " .. err
-        end
-        registered_challenges[registered_challenge_count + 1] = challenge.token
-        registered_challenge_count = registered_challenge_count + 1
-        log(ngx_DEBUG, "register challenge ", typ, ": ", challenge.token)
+      local handler = self.challenge_handlers[typ]
+      local names = { authz_name(authz) }
+      local err = handler:register_challenge(
+        challenge.token,
+        challenge.token .. "." .. self.account_thumbprint,
+        names
+      )
+      if err then
+        return nil, "error registering challenge: " .. err
+      end
+      registered[#registered + 1] = { handler = handler, token = challenge.token, names = names }
+      log(ngx_DEBUG, "register challenge ", typ, ": ", challenge.token)
+
+      if challenge.status == "pending" then
         if self.conf.challenge_start_callback then
           while not self.conf.challenge_start_callback(typ, challenge.token) do
             ngx.sleep(1)
@@ -606,11 +691,29 @@ function _M:order_certificate(domain_key, ...)
         end
       end
     end
-::nextchallenge::
+  end
+  return registered, nil
+end
+
+-- create certificate workflow, used in new cert or renewal
+local function order_certificate(self, domain_key, names, replaces)
+  local order_body, order_headers, err, problem = new_order(self, names, replaces)
+  if replaces and problem and problem.type == "urn:ietf:params:acme:error:alreadyReplaced" then
+    log(ngx_INFO, "certificate ", replaces, " is already replaced, ordering without replaces")
+    order_body, order_headers, err = new_order(self, names, nil)
+  end
+  if err then
+    return nil, "failed to create new order: " .. err
   end
 
-  if registered_challenge_count == 0 and not has_valid_challenge then
-    return nil, "no challenge is registered and no challenge is valid"
+  log(ngx_DEBUG, "new order: ", json.encode(order_body))
+
+  local finalize_url = order_body.finalize
+  local order_url = order_headers["location"]
+
+  local registered, err = prepare_authorizations(self, order_body.authorizations or {})
+  if err then
+    return nil, err
   end
 
   -- Wait until the order is ready
@@ -624,7 +727,7 @@ function _M:order_certificate(domain_key, ...)
     return nil, "failed to load domain pkey: " .. err
   end
 
-  local csr, err = util.create_csr(domain_pkey, ...)
+  local csr, err = util.create_csr(domain_pkey, unpack(names))
   if err then
     return nil, "failed to create csr: " .. err
   end
@@ -636,13 +739,29 @@ function _M:order_certificate(domain_key, ...)
 
   log(ngx_DEBUG, "order is completed: ", order_url)
 
-  for _, token in ipairs(registered_challenges) do
-    for _, ch in pairs(self.challenge_handlers) do
-      ch:cleanup_challenge(token, {...})
-    end
+  for _, r in ipairs(registered) do
+    r.handler:cleanup_challenge(r.token, r.names)
   end
 
   return cert, nil
+end
+
+function _M:order_certificate(domain_key, ...)
+  return order_certificate(self, domain_key, {...}, nil)
+end
+
+-- same as order_certificate, and tells a CA supporting ACME Renewal Information
+-- which certificate is replaced (RFC 9773 section 5)
+function _M:renew_certificate(domain_key, cert_pem, ...)
+  local replaces
+  if self.directory["renewalInfo"] then
+    local err
+    replaces, err = util.ari_cert_id(cert_pem)
+    if err then
+      log(ngx_INFO, "renewing without replaces: ", err)
+    end
+  end
+  return order_certificate(self, domain_key, {...}, replaces)
 end
 
 function _M:serve_http_challenge()

@@ -184,7 +184,7 @@ local function update_cert_handler(data)
   local domain = data.domain
   local typ = data.type
   local domain_cache_key = domain_cache_key_prefix .. typ .. ":" .. domain
-  local pkey
+  local pkey, old_cert
 
   if data.renew then
     local certkey, err = get_certkey(domain, typ)
@@ -194,6 +194,7 @@ local function update_cert_handler(data)
       log(ngx_INFO, "trying to renew ", typ, " cert for domain which does not exist, creating new one")
     else
       pkey = certkey.pkey
+      old_cert = certkey.cert
     end
   else
     -- if defined, use the global (single) domain key
@@ -223,7 +224,12 @@ local function update_cert_handler(data)
     log(ngx_INFO, "creating wildcard domain certificate using SAN")
   end
 
-  local cert, err = AUTOSSL.client:order_certificate(pkey, domain, alt_domain)
+  local cert, err
+  if old_cert then
+    cert, err = AUTOSSL.client:renew_certificate(pkey, old_cert, domain, alt_domain)
+  else
+    cert, err = AUTOSSL.client:order_certificate(pkey, domain, alt_domain)
+  end
   if err then
     log(ngx_ERR, "error updating cert for ", domain, " err: ", err)
     return err
@@ -255,20 +261,27 @@ local function update_cert_handler(data)
 
 end
 
+local function ensure_client()
+  if AUTOSSL.client_initialized then
+    return nil
+  end
+  local err = AUTOSSL.client:init()
+  if err then
+    return "error during acme init: " .. err
+  end
+  local _ --[[kid]], err = AUTOSSL.client:new_account()
+  if err then
+    return "error during acme login: " .. err
+  end
+  AUTOSSL.client_initialized = true
+end
+
 -- locked wrapper for update_cert_handler
 function AUTOSSL.update_cert(data)
-  if not AUTOSSL.client_initialized then
-    local err = AUTOSSL.client:init()
-    if err then
-      log(ngx_ERR, "error during acme init: ", err)
-      return
-    end
-    local _ --[[kid]], err = AUTOSSL.client:new_account()
-    if err then
-      log(ngx_ERR, "error during acme login: ", err)
-      return
-    end
-    AUTOSSL.client_initialized = true
+  local err = ensure_client()
+  if err then
+    log(ngx_ERR, err)
+    return
   end
 
   if not AUTOSSL.is_domain_whitelisted(data.domain, true) then
@@ -320,6 +333,25 @@ function AUTOSSL.update_cert(data)
   return err
 end
 
+-- RFC 9773 section 4.2: renew at a random time inside the CA's suggested window, right
+-- away when that time comes before the next check. Without a window, renew_threshold
+-- is capped at a third of the lifetime, otherwise a certificate living shorter than
+-- the threshold would be renewed on every check.
+local function renewal_due(domain, cert_pem, now)
+  local window, err = AUTOSSL.client:renewal_info(cert_pem)
+  if window then
+    local at = window.start + math.random() * (window["end"] - window.start)
+    return at < now + AUTOSSL.config.renew_check_interval
+  end
+  if err then
+    log(ngx_WARN, "failed to get renewal info for ", domain, ", using renew_threshold: ", err)
+  end
+
+  local not_before, not_after = openssl.x509.new(cert_pem):get_lifetime()
+  local threshold = math.min(AUTOSSL.config.renew_threshold, (not_after - not_before) / 3)
+  return not_after - now < threshold
+end
+
 function AUTOSSL.check_renew(premature)
 
   -- According to docs in https://github.com/openresty/lua-nginx-module#ngxtimerat, a premature
@@ -338,6 +370,15 @@ function AUTOSSL.check_renew(premature)
   local keys, err = AUTOSSL.storage:list(domain_cache_key_prefix)
   if err then
     log(ngx_ERR, "failed to get the list of certificates from storage, error: ", err)
+    return
+  end
+  if #keys == 0 then
+    return
+  end
+
+  err = ensure_client()
+  if err then
+    log(ngx_ERR, err)
     return
   end
   for _, key in ipairs(keys) do
@@ -368,9 +409,7 @@ function AUTOSSL.check_renew(premature)
       goto continue
     end
 
-    local cert = openssl.x509.new(deserialized.cert)
-    local _, not_after = cert:get_lifetime()
-    if not_after - now < AUTOSSL.config.renew_threshold then
+    if renewal_due(domain, deserialized.cert, now) then
       local err = AUTOSSL.update_cert({
         domain = domain,
         renew = true,
@@ -487,7 +526,7 @@ function AUTOSSL.init(autossl_config, acme_config)
   if domain_whitelist then
     -- convert array part to map for better searching performance
     for _, w in ipairs(domain_whitelist) do
-      domain_whitelist[w] = true
+      domain_whitelist[util.normalize_ip(w) or w] = true
     end
     -- build regex for wildcard domain
     domain_wildcard_matcher = build_domain_wildcard_matcher(domain_whitelist)
@@ -591,16 +630,33 @@ function AUTOSSL.is_domain_whitelisted(domain, is_new_cert_needed)
   return false
 end
 
-function AUTOSSL.ssl_certificate()
-  local domain, err = ssl.server_name()
+-- the SNI, or the local address when a client connects to an IP address and sends
+-- no SNI (RFC 6066 doesn't allow IP literals in SNI)
+local function requested_name()
+  local name, err = ssl.server_name()
+  if err then
+    return nil, err
+  end
+  if name then
+    return util.normalize_ip(name) or string.lower(name)
+  end
 
-  if err or not domain then
-    log(ngx_INFO, "ignore domain ", domain, ", err: ", err)
+  local addr, typ, err = ssl.raw_server_addr()
+  if err then
+    return nil, err
+  end
+  return util.ip_from_raw(addr, typ)
+end
+
+function AUTOSSL.ssl_certificate()
+  local orig_domain, err = requested_name()
+
+  if err or not orig_domain then
+    log(ngx_INFO, "ignore domain ", orig_domain, ", err: ", err)
     return
   end
 
-  local orig_domain = string.lower(domain)
-  domain = AUTOSSL.is_domain_whitelisted(orig_domain, false)
+  local domain = AUTOSSL.is_domain_whitelisted(orig_domain, false)
 
   if not domain then
     log(ngx_INFO, "domain ", orig_domain, " not in whitelist, skipping")
