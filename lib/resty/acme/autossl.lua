@@ -617,6 +617,9 @@ function AUTOSSL.init_worker()
     end
   end
 
+  -- a reload restarts the interval timer, so reloading more often than
+  -- renew_check_interval would postpone renewal for good without this first check
+  ngx.timer.at(0, AUTOSSL.check_renew)
   ngx.timer.every(AUTOSSL.config.renew_check_interval, AUTOSSL.check_renew)
 end
 

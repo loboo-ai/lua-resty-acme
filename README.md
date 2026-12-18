@@ -203,7 +203,8 @@ addresses, which can't use `dns-01`, with `http-01`.
 
 ## Renewal
 
-When the CA supports [ACME Renewal Information](https://www.rfc-editor.org/rfc/rfc9773) (ARI),
+Certificates are checked every `renew_check_interval` seconds and once right after a worker
+starts, so reloading Nginx doesn't postpone renewal. When the CA supports [ACME Renewal Information](https://www.rfc-editor.org/rfc/rfc9773) (ARI),
 a certificate is renewed at a random time inside the window the CA suggests, and the renewal order
 tells the CA which certificate is replaced. When the CA refuses that, for example because the
 certificate was issued by the staging CA or to another account, the certificate is ordered anew.
