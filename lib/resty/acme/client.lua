@@ -235,8 +235,9 @@ function _M:jws(url, payload, nonce)
     payload = payload
   }
 
-  -- TODO: much better handling
-  if payload and payload.contact then
+  -- RFC 8555 section 6.2: newAccount is signed with the account key itself (jwk),
+  -- everything else with the account URL (kid); the contact is optional
+  if url == self.directory["newAccount"] then
     local params, err = self.account_pkey:get_parameters()
     if not params then
       return nil, "can't get parameters from account key: " .. (err or "nil")
